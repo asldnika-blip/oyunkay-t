@@ -6,7 +6,8 @@
 - Tam ekran / pencere / sekme kaydı + oyun (sistem) sesi
 - Mikrofon ve ses mikseri (seviye göstergesi, ses ayarı, sessize alma)
 - Web kamerası katmanı (konum ve boyut seçimi)
-- 720p 60 FPS veya 1080p 60 FPS, bitrate 10000–50000 kbps (en düşük 10000), MP4 veya WebM
+- 720p, 1080p, 2K, 4K ve 8K (hepsi 60 FPS), bitrate 10000–200000 kbps (en düşük 10000), MP4 veya WebM
+- Kayıtlar yalnızca sizin bilgisayarınıza kaydedilir; buluta veya GitHub'a gönderilmez
 - Duraklat/devam, ekran görüntüsü
 - Kayıt klasörü seçince doğrudan diske yazma (uzun kayıtlarda RAM dolmaz)
 - Kısayollar: F9 kayıt, F10 duraklat, F11 ekran görüntüsü (uygulama penceresi aktifken)

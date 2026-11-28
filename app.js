@@ -57,6 +57,24 @@ function stamp() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
 }
 
+/* ---------- Çözünürlük önerileri & boyut tahmini ---------- */
+const RECOMMENDED = { 720: 10000000, 1080: 10000000, 1440: 20000000, 2160: 50000000, 4320: 120000000 };
+function updateEstimate() {
+  const res = +$('resolution').value, br = Math.max(MIN_BITRATE, +$('bitrate').value);
+  const gbPer30 = ((br + 192000) * 1800) / 8 / 1e9;
+  let txt = `Tahmini boyut: 30 dk ≈ ${gbPer30.toFixed(1)} GB, 1 saat ≈ ${(gbPer30 * 2).toFixed(1)} GB.`;
+  const src = state.screenVideo?.videoHeight;
+  if (src && src < res) txt += ` Ekranınız ${src}p; görüntü ${res}p'ye büyütülecek (netlik artmaz).`;
+  if (res >= 4320) txt += ' 8K60 çoğu ekran kartında tarayıcıdan kaydedilemez; kayıt başlamazsa 4K seçin.';
+  else if (res >= 2160) txt += ' 4K60 güçlü bir ekran kartı ister.';
+  $('sizeEstimate').textContent = txt;
+}
+function onResolutionChange() {
+  const rec = RECOMMENDED[+$('resolution').value];
+  if (+$('bitrate').value < rec) $('bitrate').value = String(rec);
+  updateEstimate();
+}
+
 /* ---------- Format desteği ---------- */
 const FORMATS = [
   { label: 'MP4 (H.264)', mime: 'video/mp4;codecs=avc1.640033,mp4a.40.2', ext: 'mp4' },
@@ -151,6 +169,7 @@ async function pickScreen() {
 
     stream.getVideoTracks()[0].addEventListener('ended', onScreenEnded);
     resizeCanvas();
+    updateEstimate();
     $('placeholder').classList.add('hidden');
     $('btnRecord').disabled = false;
     $('btnShot').disabled = false;
@@ -325,6 +344,10 @@ async function startRecording() {
     } catch (e) { toast('Klasöre yazılamadı, kayıt bellekte tutulacak.'); }
   }
 
+  if (!state.writable) {
+    toast('Uyarı: kayıt klasörü seçilmedi. Uzun kayıtlar bellekte tutulur ve bilgisayarı yavaşlatabilir. “Kayıt klasörü seç” önerilir.', 7000);
+  }
+
   let rec;
   try {
     rec = new MediaRecorder(stream, {
@@ -357,6 +380,10 @@ async function startRecording() {
     }
     addRecording({ name, url: URL.createObjectURL(file), size: file.size, duration: rec._duration, type: 'video', saved: !!writable });
     if (canvasStream) stopStream(canvasStream);
+  };
+  rec.onerror = (e) => {
+    toast('Kayıt hatası: ' + (e.error?.message || 'kodlayıcı bu ayarı desteklemiyor') + '. Daha düşük çözünürlük deneyin.', 8000);
+    stopRecording();
   };
   rec.start(1000);
   state.recorder = rec;
@@ -510,6 +537,8 @@ $('btnRecord').onclick = () => (state.recorder ? stopRecording() : startRecordin
 $('btnPause').onclick = togglePause;
 $('btnShot').onclick = screenshot;
 $('btnFolder').onclick = pickFolder;
+$('resolution').onchange = onResolutionChange;
+$('bitrate').onchange = updateEstimate;
 $('chkMic').onchange = toggleMic;
 $('chkCam').onchange = toggleCam;
 $('micSelect').onchange = () => $('chkMic').checked && toggleMic();
@@ -541,5 +570,6 @@ if (!navigator.mediaDevices?.getDisplayMedia) {
   $('btnScreen').disabled = true;
 }
 fillFormats();
+updateEstimate();
 listDevices();
 loadFolder();

@@ -87,6 +87,9 @@
             <select id="resolution">
               <option value="720">720p · 60 FPS</option>
               <option value="1080" selected>1080p · 60 FPS</option>
+              <option value="1440">2K (1440p) · 60 FPS</option>
+              <option value="2160">4K (2160p) · 60 FPS</option>
+              <option value="4320">8K (4320p) · 60 FPS</option>
             </select>
           </label>
           <label>Bitrate (kbps)
@@ -96,12 +99,16 @@
               <option value="20000000">20000 kbps</option>
               <option value="30000000">30000 kbps</option>
               <option value="50000000">50000 kbps</option>
+              <option value="80000000">80000 kbps</option>
+              <option value="120000000">120000 kbps</option>
+              <option value="200000000">200000 kbps</option>
             </select>
           </label>
           <label>Format
             <select id="format"></select>
           </label>
         </div>
+        <p id="sizeEstimate" class="muted small"></p>
         <button id="btnFolder" class="btn ghost block">📁 Kayıt klasörü seç (otomatik kaydet)</button>
         <p id="folderInfo" class="muted small">Klasör seçilmedi — kayıtlar listeden indirilebilir.</p>
       </div>
