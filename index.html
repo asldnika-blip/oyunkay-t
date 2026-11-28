@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>OyunKayıt Studio</title>
+  <meta name="theme-color" content="#14161c">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span> OyunKayıt Studio</div>
+    <div class="status">
+      <span id="recIndicator" class="rec-ind">● KAYIT</span>
+      <span id="timer" class="timer">00:00:00</span>
+      <span id="sizeInfo" class="muted">0 MB</span>
+    </div>
+    <button id="installBtn" class="btn ghost hidden">⬇ Uygulama olarak kur</button>
+  </header>
+
+  <main class="layout">
+    <!-- Önizleme -->
+    <section class="preview-wrap">
+      <div class="preview" id="preview">
+        <canvas id="canvas" width="1920" height="1080"></canvas>
+        <div id="placeholder" class="placeholder">
+          <div class="big">🎮</div>
+          <p>Kaynak eklemek için sağdaki <b>“Ekran / Oyun Seç”</b> butonuna tıklayın.</p>
+        </div>
+      </div>
+      <p class="hint">İpucu: Oyununuz <b>pencereli/kenarlıksız tam ekran</b> modundaysa yakalama en sorunsuz çalışır.</p>
+    </section>
+
+    <!-- Sağ panel -->
+    <aside class="side">
+      <div class="panel">
+        <h3>Kaynaklar</h3>
+        <button id="btnScreen" class="btn block">🖥 Ekran / Oyun Seç</button>
+        <div class="src-row">
+          <label class="switch"><input type="checkbox" id="chkMic"><span></span></label>
+          <span>Mikrofon</span>
+          <select id="micSelect" class="mini"></select>
+        </div>
+        <div class="src-row">
+          <label class="switch"><input type="checkbox" id="chkCam"><span></span></label>
+          <span>Web kamerası</span>
+          <select id="camSelect" class="mini"></select>
+        </div>
+        <div class="src-row" id="camPosRow">
+          <span class="muted">Kamera konumu</span>
+          <select id="camPos" class="mini">
+            <option value="br">Sağ alt</option>
+            <option value="bl">Sol alt</option>
+            <option value="tr">Sağ üst</option>
+            <option value="tl">Sol üst</option>
+          </select>
+          <select id="camSize" class="mini">
+            <option value="0.18">Küçük</option>
+            <option value="0.25" selected>Orta</option>
+            <option value="0.33">Büyük</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Ses Mikseri</h3>
+        <div class="mixer">
+          <div class="ch">
+            <div class="ch-head"><span>🔊 Oyun / Sistem</span><button class="mute" data-ch="desktop">🔈</button></div>
+            <div class="meter"><div id="meterDesktop"></div></div>
+            <input type="range" id="volDesktop" min="0" max="2" step="0.01" value="1">
+          </div>
+          <div class="ch">
+            <div class="ch-head"><span>🎙 Mikrofon</span><button class="mute" data-ch="mic">🔈</button></div>
+            <div class="meter"><div id="meterMic"></div></div>
+            <input type="range" id="volMic" min="0" max="2" step="0.01" value="1">
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Ayarlar</h3>
+        <div class="grid2">
+          <label>Çözünürlük
+            <select id="resolution">
+              <option value="720">720p · 60 FPS</option>
+              <option value="1080" selected>1080p · 60 FPS</option>
+            </select>
+          </label>
+          <label>Bitrate (kbps)
+            <select id="bitrate">
+              <option value="10000000" selected>10000 kbps</option>
+              <option value="15000000">15000 kbps</option>
+              <option value="20000000">20000 kbps</option>
+              <option value="30000000">30000 kbps</option>
+              <option value="50000000">50000 kbps</option>
+            </select>
+          </label>
+          <label>Format
+            <select id="format"></select>
+          </label>
+        </div>
+        <button id="btnFolder" class="btn ghost block">📁 Kayıt klasörü seç (otomatik kaydet)</button>
+        <p id="folderInfo" class="muted small">Klasör seçilmedi — kayıtlar listeden indirilebilir.</p>
+      </div>
+
+      <div class="panel controls">
+        <button id="btnRecord" class="btn rec" disabled>⏺ Kaydı Başlat</button>
+        <button id="btnPause" class="btn" disabled>⏸ Duraklat</button>
+        <button id="btnShot" class="btn" disabled>📸 Ekran Görüntüsü</button>
+        <p class="muted small">Kısayollar (uygulama penceresi aktifken): <kbd>F9</kbd> kayıt, <kbd>F10</kbd> duraklat, <kbd>F11</kbd> ekran görüntüsü</p>
+      </div>
+    </aside>
+  </main>
+
+  <section class="panel recordings">
+    <h3>Kayıtlar</h3>
+    <div id="recList" class="rec-list"><p class="muted">Henüz kayıt yok.</p></div>
+  </section>
+
+  <div id="toast" class="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>
