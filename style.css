@@ -106,3 +106,40 @@ kbd { background: var(--panel2); border: 1px solid var(--line); border-radius: 4
   transition: .25s; opacity: 0; z-index: 99;
 }
 .toast.show { transform: translateX(-50%) translateY(0); opacity: 1; }
+
+/* --- v2: dönüştürme, filtreler, menü --- */
+#overlay { position: absolute; inset: 0; width: 100%; height: 100%; cursor: default; touch-action: none; }
+.toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px;
+}
+.toolbar button {
+  background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+  padding: 6px 9px; cursor: pointer; font: inherit; font-size: 13px;
+}
+.toolbar button:hover { border-color: var(--accent); }
+.toolbar .sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; }
+.seg { display: flex; }
+.seg button { border-radius: 0; }
+.seg button:first-child { border-radius: 6px 0 0 6px; }
+.seg button:last-child { border-radius: 0 6px 6px 0; border-left: none; }
+.seg button.on { background: var(--accent); border-color: var(--accent); }
+.field { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; margin: 4px 0 8px; }
+.field select { max-width: none; }
+.warn { color: #ffa502; margin: 4px 0 0; }
+.ok { color: var(--green); margin: 4px 0 0; }
+.chk { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; flex-wrap: wrap; }
+.chk input { accent-color: var(--accent); }
+.gate-row { display: flex; align-items: center; gap: 8px; margin: 0 0 6px 24px; }
+.gate-row input { flex: 1; }
+.ctx {
+  position: fixed; z-index: 100; min-width: 260px; background: #1d2029; border: 1px solid var(--line);
+  border-radius: 8px; padding: 4px; box-shadow: 0 10px 30px rgba(0,0,0,.5);
+}
+.ctx button {
+  display: flex; justify-content: space-between; width: 100%; background: none; border: none; color: var(--text);
+  padding: 7px 10px; text-align: left; font: inherit; cursor: pointer; border-radius: 4px;
+}
+.ctx button:hover { background: var(--accent); }
+.ctx hr { border: none; border-top: 1px solid var(--line); margin: 4px 0; }
+.ctx-title { padding: 6px 10px; color: var(--muted); font-size: 12px; text-transform: uppercase; }

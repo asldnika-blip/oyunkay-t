@@ -1,5 +1,5 @@
 // Basit çevrimdışı önbellek — uygulama internet olmadan da açılır.
-const CACHE = 'oyunkayit-v1';
+const CACHE = 'oyunkayit-v2';
 const FILES = ['./', './index.html', './style.css', './app.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png'];
 

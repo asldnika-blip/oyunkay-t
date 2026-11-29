@@ -15,6 +15,7 @@
     <div class="status">
       <span id="recIndicator" class="rec-ind">● KAYIT</span>
       <span id="timer" class="timer">00:00:00</span>
+      <span id="fpsInfo" class="muted">— FPS</span>
       <span id="sizeInfo" class="muted">0 MB</span>
     </div>
     <button id="installBtn" class="btn ghost hidden">⬇ Uygulama olarak kur</button>
@@ -25,12 +26,32 @@
     <section class="preview-wrap">
       <div class="preview" id="preview">
         <canvas id="canvas" width="1920" height="1080"></canvas>
+        <canvas id="overlay" width="1920" height="1080"></canvas>
         <div id="placeholder" class="placeholder">
           <div class="big">🎮</div>
           <p>Kaynak eklemek için sağdaki <b>“Ekran / Oyun Seç”</b> butonuna tıklayın.</p>
         </div>
       </div>
-      <p class="hint">İpucu: Oyununuz <b>pencereli/kenarlıksız tam ekran</b> modundaysa yakalama en sorunsuz çalışır.</p>
+
+      <div class="toolbar">
+        <div class="seg" id="srcSeg">
+          <button data-src="screen" class="on">🖥 Ekran</button>
+          <button data-src="cam">📷 Kamera</button>
+        </div>
+        <span class="sep"></span>
+        <button data-act="fit" title="Ekrana sığdır (Ctrl+F)">⛶ Sığdır</button>
+        <button data-act="cover" title="Ekrana genişlet (Ctrl+S)">⤢ Genişlet</button>
+        <button data-act="stretch" title="Ekrana uzat (en-boy oranını bozar)">↔ Uzat</button>
+        <button data-act="center" title="Ekrana ortala (Ctrl+D)">◎ Ortala</button>
+        <span class="sep"></span>
+        <button data-act="rotL" title="90° saatin tersi yönünde döndür">⟲</button>
+        <button data-act="rotR" title="90° saat yönünde döndür">⟳</button>
+        <button data-act="flipH" title="Yatay çevir">⇋</button>
+        <button data-act="flipV" title="Dikey çevir">⇵</button>
+        <span class="sep"></span>
+        <button data-act="reset" title="Dönüştürmeyi sıfırla (Ctrl+R)">↺ Sıfırla</button>
+      </div>
+      <p class="hint">Önizlemede kaynağa tıklayıp <b>sürükleyerek taşıyın</b>, kenar ve köşelerdeki tutamaçlarla <b>serbestçe boyutlandırın</b> (Shift = oranı koru). Sağ tık = dönüştürme menüsü.</p>
     </section>
 
     <!-- Sağ panel -->
@@ -38,6 +59,9 @@
       <div class="panel">
         <h3>Kaynaklar</h3>
         <button id="btnScreen" class="btn block">🖥 Ekran / Oyun Seç</button>
+        <label class="field">Oyun sesi kaynağı
+          <select id="gameAudio"></select>
+        </label>
         <div class="src-row">
           <label class="switch"><input type="checkbox" id="chkMic"><span></span></label>
           <span>Mikrofon</span>
@@ -48,20 +72,6 @@
           <span>Web kamerası</span>
           <select id="camSelect" class="mini"></select>
         </div>
-        <div class="src-row" id="camPosRow">
-          <span class="muted">Kamera konumu</span>
-          <select id="camPos" class="mini">
-            <option value="br">Sağ alt</option>
-            <option value="bl">Sol alt</option>
-            <option value="tr">Sağ üst</option>
-            <option value="tl">Sol üst</option>
-          </select>
-          <select id="camSize" class="mini">
-            <option value="0.18">Küçük</option>
-            <option value="0.25" selected>Orta</option>
-            <option value="0.33">Büyük</option>
-          </select>
-        </div>
       </div>
 
       <div class="panel">
@@ -71,6 +81,7 @@
             <div class="ch-head"><span>🔊 Oyun / Sistem</span><button class="mute" data-ch="desktop">🔈</button></div>
             <div class="meter"><div id="meterDesktop"></div></div>
             <input type="range" id="volDesktop" min="0" max="2" step="0.01" value="1">
+            <p id="desktopStatus" class="small warn">Ses kaynağı yok</p>
           </div>
           <div class="ch">
             <div class="ch-head"><span>🎙 Mikrofon</span><button class="mute" data-ch="mic">🔈</button></div>
@@ -78,6 +89,20 @@
             <input type="range" id="volMic" min="0" max="2" step="0.01" value="1">
           </div>
         </div>
+      </div>
+
+      <div class="panel">
+        <h3>Mikrofon Filtreleri</h3>
+        <label class="chk"><input type="checkbox" id="fNoise" checked> Gürültü bastırma <span class="muted small">(fan, klima, uğultu)</span></label>
+        <label class="chk"><input type="checkbox" id="fEcho" checked> Yankı engelleme <span class="muted small">(hoparlör sesini almaz)</span></label>
+        <label class="chk"><input type="checkbox" id="fHigh" checked> Düşük frekans filtresi <span class="muted small">(masa titreşimi, rüzgâr)</span></label>
+        <label class="chk"><input type="checkbox" id="fGate" checked> Gürültü kapısı <span class="muted small">(konuşmadığınızda sesi keser)</span></label>
+        <div class="gate-row">
+          <span class="muted small">Eşik</span>
+          <input type="range" id="gateTh" min="-80" max="-20" step="1" value="-50">
+          <span id="gateVal" class="small">-50 dB</span>
+        </div>
+        <label class="chk"><input type="checkbox" id="fAgc"> Otomatik ses seviyesi</label>
       </div>
 
       <div class="panel">
@@ -107,6 +132,12 @@
           <label>Format
             <select id="format"></select>
           </label>
+          <label>Bitrate modu
+            <select id="brMode">
+              <option value="constant" selected>Sabit (CBR)</option>
+              <option value="variable">Değişken (VBR)</option>
+            </select>
+          </label>
         </div>
         <p id="sizeEstimate" class="muted small"></p>
         <button id="btnFolder" class="btn ghost block">📁 Kayıt klasörü seç (otomatik kaydet)</button>
@@ -126,6 +157,26 @@
     <h3>Kayıtlar</h3>
     <div id="recList" class="rec-list"><p class="muted">Henüz kayıt yok.</p></div>
   </section>
+
+  <!-- Sağ tık menüsü -->
+  <div id="ctxMenu" class="ctx hidden">
+    <div class="ctx-title" id="ctxTitle">Kaynak</div>
+    <button data-act="reset">Dönüştürmeyi sıfırla <kbd>Ctrl+R</kbd></button>
+    <hr>
+    <button data-act="rotR">90° saat yönünde döndür</button>
+    <button data-act="rotL">90° saatin tersi yönünde döndür</button>
+    <button data-act="rot180">180° döndür</button>
+    <hr>
+    <button data-act="flipH">Yatay çevir</button>
+    <button data-act="flipV">Dikey çevir</button>
+    <hr>
+    <button data-act="fit">Ekrana sığdır <kbd>Ctrl+F</kbd></button>
+    <button data-act="cover">Ekrana genişlet <kbd>Ctrl+S</kbd></button>
+    <button data-act="stretch">Ekrana uzat</button>
+    <button data-act="center">Ekrana ortala <kbd>Ctrl+D</kbd></button>
+    <button data-act="centerV">Dikeye hizala</button>
+    <button data-act="centerH">Yataya hizala</button>
+  </div>
 
   <div id="toast" class="toast"></div>
   <script src="app.js"></script>
