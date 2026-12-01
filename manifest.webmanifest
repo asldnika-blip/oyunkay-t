@@ -1,6 +1,6 @@
 {
-  "name": "OyunKayıt Studio",
-  "short_name": "OyunKayıt",
+  "name": "Nika Kayıt",
+  "short_name": "Nika Kayıt",
   "description": "Ücretsiz, tarayıcı tabanlı oyun ve ekran kayıt programı",
   "start_url": "./index.html",
   "scope": "./",

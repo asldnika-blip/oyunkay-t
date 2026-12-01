@@ -1,6 +1,6 @@
 // Basit çevrimdışı önbellek — uygulama internet olmadan da açılır.
-const CACHE = 'oyunkayit-v2';
-const FILES = ['./', './index.html', './style.css', './app.js', './manifest.webmanifest',
+const CACHE = 'nikakayit-v3';
+const FILES = ['./', './index.html', './style.css', './app.js', './render-worker.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

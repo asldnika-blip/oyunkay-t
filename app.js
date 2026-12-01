@@ -1,8 +1,8 @@
-/* OyunKayıt Studio v2 — tarayıcı tabanlı oyun/ekran kayıt uygulaması
+/* Nika Kayıt v3 — tarayıcı tabanlı oyun/ekran kayıt uygulaması
  *
- * Görüntü yolu: ekran ve kamera kareleri sabit 60 FPS'lik bir zamanlayıcıyla
- * çıkış tuvaline (seçilen çözünürlükte) çizilir; her tik bir kare olarak kodlayıcıya
- * gönderilir. Böylece Windows ekran yakalaması kare atlasa bile kayıt sabit 60 FPS olur.
+ * Görüntü yolu: ekran ve kamera kareleri ayrı bir iş parçacığına (render-worker.js)
+ * aktarılır; orada sabit 60 FPS ile çıkış tuvaline çizilip kodlayıcıya gönderilir.
+ * Bu dosya arayüzü, sesi, dönüştürme/kırpma düzenlemesini ve kayıt dosyasını yönetir.
  */
 'use strict';
 
@@ -11,32 +11,30 @@ const FPS = 60;
 const MIN_BITRATE = 10000000; // en düşük 10000 kbps
 const OUT_SIZES = { 720: [1280, 720], 1080: [1920, 1080], 1440: [2560, 1440], 2160: [3840, 2160], 4320: [7680, 4320] };
 const RECOMMENDED = { 720: 10000000, 1080: 10000000, 1440: 20000000, 2160: 50000000, 4320: 120000000 };
+const SUPPORTED = 'MediaStreamTrackProcessor' in window && 'VideoEncoder' in window && 'AudioEncoder' in window
+  && 'VideoFrame' in window && !!HTMLCanvasElement.prototype.transferControlToOffscreen;
 
 const canvas = $('canvas');
-const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 const overlay = $('overlay');
 const octx = overlay.getContext('2d');
+let outW = 1920, outH = 1080;
 
-/* Kaynaklar: her biri bir dönüştürme (t) taşır — çıkış tuvali koordinatlarında */
+/* Kaynaklar: dönüştürme (t) çıkış tuvali koordinatlarında, kırpma (crop) kaynak pikselinde */
 function makeSource(kind) {
-  return { kind, stream: null, video: null, reader: null, frame: null, natW: 0, natH: 0,
-    t: null, fitMode: kind === 'screen' ? 'fit' : null };
+  return { kind, stream: null, natW: 0, natH: 0, t: null, crop: { n: 0, e: 0, s: 0, w: 0 },
+    fitMode: kind === 'screen' ? 'fit' : null };
 }
 const sources = { screen: makeSource('screen'), cam: makeSource('cam') };
 
 const state = {
-  selected: 'screen',
-  gameAudioStream: null,
-  micStream: null,
+  selected: 'screen', cropMode: false,
+  gameAudioStream: null, micStream: null,
   audioCtx: null, dest: null, gateNode: null, highpass: null, micInput: null,
   desktop: { source: null, gain: null, analyser: null, muted: false },
   mic: { source: null, gain: null, analyser: null, muted: false },
-  recorder: null, bytes: 0,
-  dirHandle: null,
+  recorder: null, bytes: 0, dirHandle: null,
   recStart: 0, pausedTotal: 0, pauseStart: 0, timerId: null,
-  ticker: null,
-  gen: null, genWriter: null, genPending: 0, capTrack: null,
-  frameCount: 0, fpsT0: 0,
+  busy: false, extConnected: false,
 };
 
 /* ---------- Yardımcılar ---------- */
@@ -49,55 +47,84 @@ function toast(msg, ms = 3200) {
 const pad = (n) => String(n).padStart(2, '0');
 const fmtTime = (ms) => { const s = Math.floor(ms / 1000); return `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`; };
 const fmtSize = (b) => (b > 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(1) + ' MB');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function stamp() {
   const d = new Date();
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`;
 }
 function stopStream(s) { if (s) s.getTracks().forEach((t) => t.stop()); }
+function lsGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch { /* yoksay */ } }
 
-/* ---------- Format desteği (AAC ses öncelikli: Windows'ta her oynatıcıda açılır) ---------- */
-const FORMATS = [
-  { label: 'MP4 (H.264 + AAC)', mime: 'video/mp4;codecs=avc1.640034,mp4a.40.2', ext: 'mp4' },
-  { label: 'MP4 (H.264 + AAC)', mime: 'video/mp4;codecs=avc1.640033,mp4a.40.2', ext: 'mp4' },
-  { label: 'MP4 (H.264 + AAC)', mime: 'video/mp4;codecs=avc1.64002A,mp4a.40.2', ext: 'mp4' },
-  { label: 'MP4 (H.264 + AAC)', mime: 'video/mp4;codecs=avc1,mp4a.40.2', ext: 'mp4' },
-  { label: 'MP4 (H.264 + Opus)', mime: 'video/mp4;codecs=avc1,opus', ext: 'mp4' },
-  { label: 'MP4', mime: 'video/mp4', ext: 'mp4' },
-  { label: 'WebM (H.264)', mime: 'video/webm;codecs=h264,opus', ext: 'webm' },
-  { label: 'WebM (VP9)', mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
-  { label: 'WebM (VP8)', mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-];
-function fillFormats() {
-  const sel = $('format'); const seen = new Set();
-  FORMATS.forEach((f, i) => {
-    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported(f.mime) || seen.has(f.label)) return;
-    seen.add(f.label);
-    const o = document.createElement('option'); o.value = i; o.textContent = f.label; sel.appendChild(o);
-  });
-  if (!sel.options.length) toast('Bu tarayıcı video kaydını desteklemiyor. Chrome veya Edge kullanın.', 8000);
+/* ---------- Çizim iş parçacığı ---------- */
+let worker = null;
+const workerWaiters = {};
+function initWorker() {
+  const off = canvas.transferControlToOffscreen();
+  worker = new Worker('render-worker.js');
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'nat') updateNat(sources[m.key], m.w, m.h);
+    else if (m.type === 'stats') {
+      $('fpsInfo').textContent = state.recorder ? `${m.rec} FPS kayıt` : `${m.render} FPS`;
+    } else if (m.type === 'data') onRecData(m.buf, m.position);
+    else if (m.type === 'warn') toast(m.msg, 6000);
+    else if (m.type === 'recError' && state.recorder) { toast('Kayıt hatası: ' + m.msg, 9000); abortRecording(); }
+    if (workerWaiters[m.type]) { workerWaiters[m.type](m); delete workerWaiters[m.type]; }
+  };
+  worker.postMessage({ type: 'init', canvas: off, fps: FPS }, [off]);
+}
+const waitWorker = (type) => new Promise((r) => (workerWaiters[type] = r));
+function sync(key) {
+  const s = sources[key];
+  worker?.postMessage({ type: 'transform', key, t: s.t && { ...s.t }, crop: { ...s.crop } });
+  if (key === state.selected) showCropInputs();
+}
+const syncAll = () => { sync('screen'); sync('cam'); };
+
+/* ---------- Format desteği (WebCodecs) ---------- */
+async function detectFormats() {
+  const sel = $('format');
+  sel.innerHTML = '';
+  const audioOk = async (codec) => {
+    try { return (await AudioEncoder.isConfigSupported({ codec, sampleRate: 48000, numberOfChannels: 2, bitrate: 192000 })).supported; }
+    catch { return false; }
+  };
+  let videoOk = false;
+  for (const c of ['avc1.64002A', 'avc1.4D002A', 'avc1.42002A']) {
+    try {
+      if ((await VideoEncoder.isConfigSupported({ codec: c, width: 1920, height: 1080, framerate: 60, bitrate: 10000000 })).supported) { videoOk = true; break; }
+    } catch { /* sonraki */ }
+  }
+  if (!videoOk) return false;
+  if (await audioOk('mp4a.40.2')) sel.add(new Option('MP4 (H.264 + AAC)', 'aac'));
+  if (await audioOk('opus')) sel.add(new Option('MP4 (H.264 + Opus)', 'opus'));
+  if (!sel.options.length) sel.add(new Option('MP4 (H.264, sessiz)', 'none'));
+  return true;
 }
 
 /* ---------- Çıkış boyutu ---------- */
 function outSize() { return OUT_SIZES[$('resolution').value] || OUT_SIZES[1080]; }
 function applyOutSize() {
   const [W, H] = outSize();
-  if (canvas.width === W && canvas.height === H) return;
-  const k = W / canvas.width;
-  for (const s of Object.values(sources)) {
-    if (s.t) { s.t.x *= k; s.t.y *= k; s.t.w *= k; s.t.h *= k; }
-  }
-  canvas.width = overlay.width = W;
-  canvas.height = overlay.height = H;
+  if (outW === W && outH === H) return;
+  const k = W / outW;
+  for (const s of Object.values(sources)) if (s.t) { s.t.x *= k; s.t.y *= k; s.t.w *= k; s.t.h *= k; }
+  outW = overlay.width = W; outH = overlay.height = H;
+  worker?.postMessage({ type: 'size', w: W, h: H });
   for (const s of Object.values(sources)) if (s.fitMode && s.t) applyFit(s, s.fitMode);
+  syncAll();
 }
 
-/* ---------- Dönüştürme (transform) ---------- */
+/* ---------- Dönüştürme ---------- */
+const visW = (s) => Math.max(1, s.natW - s.crop.w - s.crop.e);
+const visH = (s) => Math.max(1, s.natH - s.crop.n - s.crop.s);
 const isSide = (s) => s.t && s.t.rot % 180 !== 0;
-function rotatedNat(s) { return isSide(s) ? [s.natH, s.natW] : [s.natW, s.natH]; }
+const rotatedNat = (s) => (isSide(s) ? [visH(s), visW(s)] : [visW(s), visH(s)]);
 function defaultT(s) {
   const [W, H] = outSize();
   if (s.kind === 'screen') return { x: 0, y: 0, w: W, h: H, rot: 0, flipH: false, flipV: false };
-  const w = Math.round(W * 0.25), h = Math.round(w * (s.natH / s.natW || 9 / 16)), m = Math.round(W * 0.015);
+  const w = Math.round(W * 0.25), h = Math.round(w * (visH(s) / visW(s) || 9 / 16)), m = Math.round(W * 0.015);
   return { x: W - w - m, y: H - h - m, w, h, rot: 0, flipH: false, flipV: false };
 }
 function applyFit(s, mode) {
@@ -114,6 +141,7 @@ function applyFit(s, mode) {
   s.fitMode = mode;
 }
 function doAction(act, key = state.selected) {
+  if (act === 'cropMode') return setCropMode(!state.cropMode);
   const s = sources[key];
   if (!s.stream || !s.t) return toast(key === 'cam' ? 'Önce web kamerasını açın.' : 'Önce ekran/oyun seçin.');
   const [W, H] = outSize();
@@ -121,157 +149,268 @@ function doAction(act, key = state.selected) {
   const rotate = (deg) => {
     const cx = t.x + t.w / 2, cy = t.y + t.h / 2;
     t.rot = (t.rot + deg + 360) % 360;
-    if (deg % 180) { [t.w, t.h] = [t.h, t.w]; }
+    if (deg % 180) [t.w, t.h] = [t.h, t.w];
     t.x = cx - t.w / 2; t.y = cy - t.h / 2;
     if (s.fitMode) applyFit(s, s.fitMode);
   };
+  let keepFit = false;
   switch (act) {
-    case 'fit': case 'cover': case 'stretch': applyFit(s, act); return;
+    case 'fit': case 'cover': case 'stretch': applyFit(s, act); keepFit = true; break;
     case 'center': t.x = (W - t.w) / 2; t.y = (H - t.h) / 2; break;
     case 'centerV': t.y = (H - t.h) / 2; break;
     case 'centerH': t.x = (W - t.w) / 2; break;
-    case 'rotR': rotate(90); return;
-    case 'rotL': rotate(-90); return;
-    case 'rot180': rotate(180); return;
-    case 'flipH': t.flipH = !t.flipH; return;
-    case 'flipV': t.flipV = !t.flipV; return;
+    case 'rotR': rotate(90); keepFit = true; break;
+    case 'rotL': rotate(-90); keepFit = true; break;
+    case 'rot180': rotate(180); keepFit = true; break;
+    case 'flipH': t.flipH = !t.flipH; keepFit = true; break;
+    case 'flipV': t.flipV = !t.flipV; keepFit = true; break;
+    case 'cropReset': resetCrop(s); keepFit = true; break;
     case 'reset':
+      s.crop = { n: 0, e: 0, s: 0, w: 0 };
       s.t = defaultT(s);
-      if (s.kind === 'screen') applyFit(s, 'fit'); else s.fitMode = null;
-      return;
+      s.fitMode = null;
+      if (s.kind === 'screen') applyFit(s, 'fit');
+      keepFit = true;
+      break;
   }
-  s.fitMode = null;
+  if (!keepFit) s.fitMode = null;
+  sync(key);
 }
 function selectSource(key) {
   state.selected = key;
   document.querySelectorAll('#srcSeg button').forEach((b) => b.classList.toggle('on', b.dataset.src === key));
+  showCropInputs();
 }
 
-/* ---------- Kare okuma ---------- */
-async function attachVideo(src, stream) {
+/* ---------- Kırpma ---------- */
+const DIRS = { n: [0, -1], e: [1, 0], s: [0, 1], w: [-1, 0] };
+const vecToEdge = ([x, y]) => (Math.abs(x) > Math.abs(y) ? (x > 0 ? 'e' : 'w') : (y > 0 ? 's' : 'n'));
+// Kaynağın bir kenarı, döndürme/çevirme sonrası ekranda hangi kenara denk geliyor?
+function srcToScreenEdge(t, edge) {
+  let [x, y] = DIRS[edge];
+  if (t.flipH) x = -x;
+  if (t.flipV) y = -y;
+  const a = (t.rot * Math.PI) / 180;
+  return vecToEdge([x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)]);
+}
+function screenToSrcEdge(t, edge) {
+  const [x, y] = DIRS[edge];
+  const a = (-t.rot * Math.PI) / 180;
+  let X = x * Math.cos(a) - y * Math.sin(a), Y = x * Math.sin(a) + y * Math.cos(a);
+  if (t.flipH) X = -X;
+  if (t.flipV) Y = -Y;
+  return vecToEdge([X, Y]);
+}
+// Kaynak kenarından d piksel kırp (negatif = geri aç). Görüntü ölçeği korunur, kutu küçülür.
+function applyCropDelta(s, edge, d) {
+  const c = s.crop, t = s.t;
+  const horiz = edge === 'e' || edge === 'w';
+  const nat = horiz ? s.natW : s.natH;
+  const other = horiz ? (edge === 'e' ? c.w : c.e) : (edge === 'n' ? c.s : c.n);
+  const nv = Math.round(Math.min(Math.max(0, c[edge] + d), nat - other - 16));
+  const actual = nv - c[edge];
+  if (!actual) return;
+  const [rnw, rnh] = rotatedNat(s);
+  const he = srcToScreenEdge(t, edge);
+  const k = he === 'e' || he === 'w' ? t.w / rnw : t.h / rnh;
+  c[edge] = nv;
+  const px = actual * k;
+  if (he === 'e') t.w -= px;
+  else if (he === 'w') { t.x += px; t.w -= px; }
+  else if (he === 'n') { t.y += px; t.h -= px; }
+  else t.h -= px;
+  if (s.fitMode) applyFit(s, s.fitMode);
+}
+function resetCrop(s) { for (const e of ['n', 'e', 's', 'w']) applyCropDelta(s, e, -s.crop[e]); }
+function setCropMode(on) {
+  state.cropMode = on;
+  $('btnCropMode').classList.toggle('on', on);
+  if (on) toast('Kırpma modu açık: kenar tutamaçlarını sürükleyerek kırpın.');
+}
+function showCropInputs() {
+  const s = sources[state.selected];
+  document.querySelectorAll('.crop-in').forEach((inp) => {
+    if (document.activeElement !== inp) inp.value = s.crop[inp.dataset.crop];
+    inp.disabled = !s.stream;
+  });
+}
+document.querySelectorAll('.crop-in').forEach((inp) => {
+  inp.onchange = () => {
+    const s = sources[state.selected];
+    if (!s.stream || !s.t) return;
+    applyCropDelta(s, inp.dataset.crop, (+inp.value || 0) - s.crop[inp.dataset.crop]);
+    sync(state.selected);
+  };
+});
+
+/* ---------- Kaynak bağlama ---------- */
+function attachVideo(src, stream) {
   src.stream = stream;
   const track = stream.getVideoTracks()[0];
-  if ('MediaStreamTrackProcessor' in window) {
-    // Kareler doğrudan okunur — uygulama penceresi arka plandayken de çalışır
-    const proc = new MediaStreamTrackProcessor({ track });
-    const reader = proc.readable.getReader();
-    src.reader = reader;
-    (async () => {
-      try {
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          if (src.frame) src.frame.close();
-          src.frame = value;
-          updateNat(src, value.displayWidth, value.displayHeight);
-        }
-      } catch { /* akış kapandı */ }
-    })();
-  } else {
-    const v = document.createElement('video');
-    v.muted = true; v.playsInline = true; v.srcObject = stream;
-    await v.play();
-    src.video = v;
-    v.addEventListener('resize', () => updateNat(src, v.videoWidth, v.videoHeight));
-    updateNat(src, v.videoWidth, v.videoHeight);
-  }
+  const proc = new MediaStreamTrackProcessor({ track });
+  worker.postMessage({ type: 'source', key: src.kind, readable: proc.readable }, [proc.readable]);
+  sync(src.kind);
 }
 function updateNat(src, w, h) {
   if (!w || !h || (w === src.natW && h === src.natH)) return;
+  const first = !src.natW;
   src.natW = w; src.natH = h;
   if (!src.t) { src.t = defaultT(src); if (src.kind === 'screen') applyFit(src, 'fit'); }
   else if (src.fitMode) applyFit(src, src.fitMode);
+  if (first && src.kind === 'cam' && src.t) { // kamera oranına göre yüksekliği ayarla
+    const [rnw, rnh] = rotatedNat(src);
+    src.t.h = src.t.w * (rnh / rnw);
+  }
+  sync(src.kind);
   updateEstimate();
 }
 function detachVideo(src) {
-  try { src.reader?.cancel(); } catch { /* yoksay */ }
-  src.reader = null;
-  if (src.frame) { src.frame.close(); src.frame = null; }
-  if (src.video) { src.video.srcObject = null; src.video = null; }
+  worker?.postMessage({ type: 'remove', key: src.kind });
   stopStream(src.stream); src.stream = null;
   src.natW = src.natH = 0;
 }
-const imageOf = (s) => s.frame || (s.video && s.video.readyState >= 2 ? s.video : null);
 
-/* ---------- Çizim ---------- */
-function drawSource(c, s) {
-  const img = imageOf(s);
-  if (!img || !s.t) return;
-  const t = s.t;
-  c.save();
-  c.translate(t.x + t.w / 2, t.y + t.h / 2);
-  c.rotate((t.rot * Math.PI) / 180);
-  c.scale(t.flipH ? -1 : 1, t.flipV ? -1 : 1);
-  const side = t.rot % 180 !== 0;
-  const dw = side ? t.h : t.w, dh = side ? t.w : t.h;
-  c.drawImage(img, -dw / 2, -dh / 2, dw, dh);
-  c.restore();
-}
-function render() {
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  drawSource(ctx, sources.screen);
-  drawSource(ctx, sources.cam);
-}
+/* ---------- Seçim çerçevesi (ana pencerede, kayda girmez) ---------- */
 function handles(t) {
   const xs = { w: t.x, c: t.x + t.w / 2, e: t.x + t.w };
   const ys = { n: t.y, c: t.y + t.h / 2, s: t.y + t.h };
   return [['nw', xs.w, ys.n], ['n', xs.c, ys.n], ['ne', xs.e, ys.n], ['e', xs.e, ys.c],
     ['se', xs.e, ys.s], ['s', xs.c, ys.s], ['sw', xs.w, ys.s], ['w', xs.w, ys.c]];
 }
-function uiScale() { return overlay.width / (overlay.clientWidth || overlay.width); }
+const uiScale = () => overlay.width / (overlay.clientWidth || overlay.width);
+let altDown = false;
 function renderOverlay() {
   octx.clearRect(0, 0, overlay.width, overlay.height);
   const s = sources[state.selected];
-  if (!s.stream || !s.t) return;
-  const k = uiScale(), t = s.t;
-  octx.lineWidth = 2 * k;
-  octx.strokeStyle = '#ff4757';
-  octx.strokeRect(t.x, t.y, t.w, t.h);
-  octx.fillStyle = '#ff4757';
-  const hs = 9 * k;
-  for (const [, x, y] of handles(t)) octx.fillRect(x - hs / 2, y - hs / 2, hs, hs);
+  if (s.stream && s.t) {
+    const k = uiScale(), t = s.t;
+    const cropping = state.cropMode || altDown;
+    const col = cropping ? '#ffa502' : '#ff4757';
+    octx.lineWidth = 2 * k; octx.strokeStyle = col;
+    if (cropping) octx.setLineDash([10 * k, 6 * k]);
+    octx.strokeRect(t.x, t.y, t.w, t.h);
+    octx.setLineDash([]);
+    octx.fillStyle = col;
+    const hs = 9 * k;
+    for (const [id, x, y] of handles(t)) {
+      if (cropping && id.length === 2) continue; // kırpmada köşe yerine kenar tutamaçları
+      octx.fillRect(x - hs / 2, y - hs / 2, hs, hs);
+    }
+  }
+  requestAnimationFrame(renderOverlay);
 }
 
-/* ---------- Sabit kare hızlı zamanlayıcı (Worker: arka planda kısılmaz) ---------- */
-function startTicker() {
-  if (state.ticker) return;
-  // Ana iş parçacığı bir önceki kareyi bitirmeden yenisi gönderilmez (yavaş bilgisayarda kuyruk birikmesin)
-  const code = `let next, iv, on = false, busy = false;
-    function loop(){ if(!on) return; next += iv; if(!busy){ busy = true; postMessage(0); }
-      setTimeout(loop, Math.max(0, next - performance.now())); }
-    onmessage = (e) => { if (e.data === 'ack') { busy = false; return; }
-      iv = e.data; next = performance.now(); if(!on){ on = true; loop(); } };`;
-  state.ticker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
-  state.ticker.onmessage = tick;
-  state.ticker.postMessage(1000 / FPS);
+/* ---------- Fare: taşıma / boyutlandırma / kırpma ---------- */
+function toCanvas(e) {
+  const r = overlay.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * overlay.width, ((e.clientY - r.top) / r.height) * overlay.height];
 }
-let lastOverlay = 0;
-function tick() {
-  try { tickInner(); } finally { state.ticker.postMessage('ack'); }
-}
-function tickInner() {
-  render();
-  const now = performance.now();
-  if (!document.hidden && now - lastOverlay > 33) { renderOverlay(); lastOverlay = now; }
-  if (state.recorder && state.recorder.state === 'recording') pushFrame(now);
-  // FPS göstergesi
-  state.frameCount++;
-  if (now - state.fpsT0 >= 1000) {
-    $('fpsInfo').textContent = `${Math.round((state.frameCount * 1000) / (now - state.fpsT0))} FPS`;
-    state.frameCount = 0; state.fpsT0 = now;
+const inside = (t, x, y) => t && x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h;
+function hitHandle(s, x, y, cropping) {
+  if (!s.stream || !s.t) return null;
+  const r = 12 * uiScale();
+  for (const [id, hx, hy] of handles(s.t)) {
+    if (cropping && id.length === 2) continue;
+    if (Math.abs(x - hx) <= r && Math.abs(y - hy) <= r) return id;
   }
+  return null;
 }
-function pushFrame(now) {
-  if (state.genWriter) {
-    if (state.genPending > 3) return; // kodlayıcı yetişemiyorsa kuyruğu şişirme
-    const vf = new VideoFrame(canvas, { timestamp: Math.round(now * 1000), duration: Math.round(1e6 / FPS) });
-    state.genPending++;
-    state.genWriter.write(vf).catch(() => {}).finally(() => state.genPending--);
-  } else if (state.capTrack?.requestFrame) {
-    state.capTrack.requestFrame();
+function hitSource(x, y) {
+  for (const key of ['cam', 'screen']) if (sources[key].stream && inside(sources[key].t, x, y)) return key;
+  return null;
+}
+const CURSORS = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', ne: 'nesw-resize', sw: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize' };
+let drag = null;
+overlay.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  hideMenu();
+  const [x, y] = toCanvas(e);
+  const cropping = state.cropMode || e.altKey;
+  let key = state.selected;
+  let h = hitHandle(sources[key], x, y, cropping);
+  if (!h) {
+    const hit = hitSource(x, y);
+    if (!hit) return;
+    key = hit; selectSource(key);
   }
-}
+  const s = sources[key];
+  const [rnw, rnh] = rotatedNat(s);
+  drag = { key, handle: h, crop: !!h && cropping, x0: x, y0: y, b: { ...s.t }, c0: { ...s.crop },
+    kx: s.t.w / rnw, ky: s.t.h / rnh };
+  overlay.setPointerCapture(e.pointerId);
+});
+overlay.addEventListener('pointermove', (e) => {
+  altDown = e.altKey;
+  const [x, y] = toCanvas(e);
+  if (!drag) {
+    const h = hitHandle(sources[state.selected], x, y, state.cropMode || e.altKey);
+    overlay.style.cursor = h ? CURSORS[h] : hitSource(x, y) ? 'move' : 'default';
+    return;
+  }
+  const s = sources[drag.key], t = s.t, b = drag.b;
+  const dx = x - drag.x0, dy = y - drag.y0;
+  const [W, H] = outSize();
+
+  if (drag.crop) {
+    const he = drag.handle;
+    const inward = he === 'e' ? -dx : he === 'w' ? dx : he === 'n' ? dy : -dy;
+    const k = he === 'e' || he === 'w' ? drag.kx : drag.ky;
+    const se = screenToSrcEdge(t, he);
+    const target = drag.c0[se] + inward / k;
+    applyCropDelta(s, se, target - s.crop[se]);
+    sync(drag.key);
+    return;
+  }
+
+  s.fitMode = null;
+  const snap = 16 * uiScale();
+  if (!drag.handle) {
+    t.x = b.x + dx; t.y = b.y + dy;
+    if (Math.abs(t.x) < snap) t.x = 0;
+    if (Math.abs(t.y) < snap) t.y = 0;
+    if (Math.abs(t.x + t.w - W) < snap) t.x = W - t.w;
+    if (Math.abs(t.y + t.h - H) < snap) t.y = H - t.h;
+  } else {
+    const hd = drag.handle, min = 20;
+    let { x: nx, y: ny, w: nw, h: nh } = b;
+    if (hd.includes('e')) nw = Math.max(min, b.w + dx);
+    if (hd.includes('w')) { nw = Math.max(min, b.w - dx); nx = b.x + b.w - nw; }
+    if (hd.includes('s')) nh = Math.max(min, b.h + dy);
+    if (hd.includes('n')) { nh = Math.max(min, b.h - dy); ny = b.y + b.h - nh; }
+    if (e.shiftKey && hd.length === 2) {
+      const ratio = b.w / b.h;
+      if (nw / nh > ratio) nh = nw / ratio; else nw = nh * ratio;
+      if (hd.includes('w')) nx = b.x + b.w - nw;
+      if (hd.includes('n')) ny = b.y + b.h - nh;
+    }
+    Object.assign(t, { x: nx, y: ny, w: nw, h: nh });
+  }
+  sync(drag.key);
+});
+overlay.addEventListener('pointerup', () => { drag = null; });
+document.addEventListener('keydown', (e) => { if (e.key === 'Alt') altDown = true; });
+document.addEventListener('keyup', (e) => { if (e.key === 'Alt') altDown = false; });
+window.addEventListener('blur', () => { altDown = false; });
+
+/* ---------- Sağ tık menüsü ---------- */
+function hideMenu() { $('ctxMenu').classList.add('hidden'); }
+overlay.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const [x, y] = toCanvas(e);
+  const hit = hitSource(x, y);
+  if (hit) selectSource(hit);
+  if (!sources[state.selected].stream) return;
+  const m = $('ctxMenu');
+  $('ctxTitle').textContent = state.selected === 'cam' ? 'Web kamerası' : 'Ekran / Oyun';
+  m.classList.remove('hidden');
+  m.style.left = Math.min(e.clientX, innerWidth - m.offsetWidth - 8) + 'px';
+  m.style.top = Math.min(e.clientY, innerHeight - m.offsetHeight - 8) + 'px';
+});
+$('ctxMenu').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-act]');
+  if (b) { doAction(b.dataset.act); hideMenu(); }
+});
+document.addEventListener('pointerdown', (e) => { if (!e.target.closest('#ctxMenu') && e.target !== overlay) hideMenu(); });
 
 /* ---------- Ses mikseri ---------- */
 const GATE_CODE = `
@@ -288,17 +427,33 @@ class NoiseGate extends AudioWorkletProcessor {
     for (let i = 0; i < n; i++) sum += inp[0][i] * inp[0][i];
     const db = 10 * Math.log10(sum / n + 1e-12);
     const enabled = p.enabled[0] > 0.5;
-    if (db > p.threshold[0]) this.hold = Math.round(0.25 * sampleRate / n); // 250 ms bekletme
+    if (db > p.threshold[0]) this.hold = Math.round(0.25 * sampleRate / n);
     else if (this.hold > 0) this.hold--;
     const target = !enabled || this.hold > 0 ? 1 : 0;
     for (let i = 0; i < n; i++) {
-      this.g += (target - this.g) * (target > this.g ? 0.02 : 0.0008); // hızlı aç, yumuşak kapat
+      this.g += (target - this.g) * (target > this.g ? 0.02 : 0.0008);
       for (let c = 0; c < out.length; c++) out[c][i] = (inp[c] || inp[0])[i] * this.g;
     }
     return true;
   }
 }
-registerProcessor('noise-gate', NoiseGate);`;
+registerProcessor('noise-gate', NoiseGate);
+
+// Kare saati: ses kartı saatine göre saniyede tam 60 tik üretir
+class FrameClock extends AudioWorkletProcessor {
+  constructor() {
+    super(); this.acc = 0; this.out = null; this.step = 800;
+    this.port.onmessage = (e) => { this.out = e.data.port; this.step = sampleRate / e.data.fps; };
+  }
+  process() {
+    if (this.out) {
+      this.acc += 128;
+      while (this.acc >= this.step) { this.acc -= this.step; this.out.postMessage(0); }
+    }
+    return true;
+  }
+}
+registerProcessor('frame-clock', FrameClock);`;
 
 async function ensureAudio() {
   if (state.audioCtx) return;
@@ -310,7 +465,6 @@ async function ensureAudio() {
     ch.analyser = ac.createAnalyser(); ch.analyser.fftSize = 512;
     ch.gain.connect(ch.analyser); ch.gain.connect(state.dest);
   }
-  // Mikrofon zinciri: giriş → düşük frekans filtresi → gürültü kapısı → ses seviyesi
   state.micInput = ac.createGain();
   state.highpass = ac.createBiquadFilter();
   state.highpass.type = 'highpass';
@@ -320,6 +474,14 @@ async function ensureAudio() {
     state.gateNode = new AudioWorkletNode(ac, 'noise-gate', { outputChannelCount: [1] });
     state.highpass.connect(state.gateNode);
     state.gateNode.connect(state.mic.gain);
+    // Kare saatini çizim iş parçacığına bağla (sessiz bir çıkışa bağlı olmalı ki çalışsın)
+    const clock = new AudioWorkletNode(ac, 'frame-clock', { numberOfInputs: 0, outputChannelCount: [1] });
+    const silent = ac.createGain(); silent.gain.value = 0;
+    clock.connect(silent); silent.connect(ac.destination);
+    const ch = new MessageChannel();
+    clock.port.postMessage({ port: ch.port1, fps: FPS }, [ch.port1]);
+    worker?.postMessage({ type: 'clockPort', port: ch.port2 }, [ch.port2]);
+    state.clockNode = clock;
   } catch {
     state.highpass.connect(state.mic.gain);
   }
@@ -357,15 +519,29 @@ function updateMeters() {
 }
 function setVolume(ch, slider) { if (ch.gain) ch.gain.gain.value = ch.muted ? 0 : +slider.value; }
 
-/* Oyun sesi: ekran paylaşımından ya da bir ses giriş aygıtından (Stereo Mix / VB-CABLE) */
+// Kısa bip (yalnızca hoparlöre gider, kayıt mikserine bağlı değildir)
+function beep(freq = 880, ms = 120, times = 1) {
+  if (!$('chkBeep').checked || !state.audioCtx) return;
+  const ac = state.audioCtx;
+  for (let i = 0; i < times; i++) {
+    const o = ac.createOscillator(), g = ac.createGain();
+    const t0 = ac.currentTime + i * (ms / 1000 + 0.06);
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.2, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + ms / 1000);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t0); o.stop(t0 + ms / 1000 + 0.02);
+  }
+}
+
 async function connectGameAudio() {
   await ensureAudio();
   stopStream(state.gameAudioStream); state.gameAudioStream = null;
   const mode = $('gameAudio').value;
   let stream = null;
-  if (mode === 'display') {
-    stream = sources.screen.stream;
-  } else if (mode !== 'none') {
+  if (mode === 'display') stream = sources.screen.stream;
+  else if (mode !== 'none') {
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: { deviceId: { exact: mode }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 2 },
@@ -395,9 +571,7 @@ function updateDesktopStatus() {
 /* ---------- Ekran yakalama ---------- */
 async function pickScreen() {
   try {
-    await ensureAudio();
-    if (state.audioCtx.state === 'suspended') await state.audioCtx.resume();
-    const stream = await navigator.mediaDevices.getDisplayMedia({
+    const p = navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: FPS, max: FPS }, width: { max: 7680 }, height: { max: 4320 }, cursor: 'always' },
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, suppressLocalAudioPlayback: false, channelCount: 2 },
       systemAudio: 'include',
@@ -406,11 +580,14 @@ async function pickScreen() {
       surfaceSwitching: 'include',
       monitorTypeSurfaces: 'include',
     });
+    ensureAudio(); // kullanıcı tıklaması geçerliyken sesi de hazırla
+    const stream = await p;
+    if (state.audioCtx.state === 'suspended') await state.audioCtx.resume();
     const s = sources.screen;
     const keepT = s.t;
     detachVideo(s);
     s.t = keepT;
-    await attachVideo(s, stream);
+    attachVideo(s, stream);
     stream.getVideoTracks()[0].addEventListener('ended', onScreenEnded);
     if ($('gameAudio').value === 'display') await connectGameAudio();
     const surface = stream.getVideoTracks()[0].getSettings().displaySurface;
@@ -423,7 +600,6 @@ async function pickScreen() {
     $('btnRecord').disabled = false;
     $('btnShot').disabled = false;
     selectSource('screen');
-    startTicker();
     toast('Kaynak hazır. F9 ile kayda başlayabilirsiniz.');
   } catch (e) {
     if (e.name !== 'NotAllowedError') toast('Ekran yakalanamadı: ' + e.message, 5000);
@@ -491,211 +667,141 @@ async function toggleCam() {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { deviceId: id ? { exact: id } : undefined, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
       });
-      await attachVideo(s, stream);
+      attachVideo(s, stream);
       selectSource('cam');
       await listDevices();
     } catch (e) {
       $('chkCam').checked = false;
       toast('Kamera açılamadı: ' + e.message, 5000);
     }
-  } else if (state.selected === 'cam') selectSource('screen');
-}
-
-/* ---------- Fare ile taşıma / boyutlandırma ---------- */
-function toCanvas(e) {
-  const r = overlay.getBoundingClientRect();
-  return [((e.clientX - r.left) / r.width) * overlay.width, ((e.clientY - r.top) / r.height) * overlay.height];
-}
-const inside = (t, x, y) => t && x >= t.x && x <= t.x + t.w && y >= t.y && y <= t.y + t.h;
-function hitHandle(s, x, y) {
-  if (!s.stream || !s.t) return null;
-  const r = 12 * uiScale();
-  for (const [id, hx, hy] of handles(s.t)) if (Math.abs(x - hx) <= r && Math.abs(y - hy) <= r) return id;
-  return null;
-}
-function hitSource(x, y) {
-  for (const key of ['cam', 'screen']) if (sources[key].stream && inside(sources[key].t, x, y)) return key;
-  return null;
-}
-const CURSORS = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', ne: 'nesw-resize', sw: 'nesw-resize', nw: 'nwse-resize', se: 'nwse-resize' };
-let drag = null;
-overlay.addEventListener('pointerdown', (e) => {
-  if (e.button !== 0) return;
-  hideMenu();
-  const [x, y] = toCanvas(e);
-  let key = state.selected;
-  let h = hitHandle(sources[key], x, y);
-  if (!h) {
-    const hit = hitSource(x, y);
-    if (!hit) return;
-    key = hit; selectSource(key);
+  } else {
+    sync('cam');
+    if (state.selected === 'cam') selectSource('screen');
   }
-  const s = sources[key];
-  drag = { key, handle: h, x0: x, y0: y, b: { ...s.t } };
-  overlay.setPointerCapture(e.pointerId);
-});
-overlay.addEventListener('pointermove', (e) => {
-  const [x, y] = toCanvas(e);
-  if (!drag) {
-    const h = hitHandle(sources[state.selected], x, y);
-    overlay.style.cursor = h ? CURSORS[h] : hitSource(x, y) ? 'move' : 'default';
-    return;
-  }
-  const s = sources[drag.key], t = s.t, b = drag.b;
-  const dx = x - drag.x0, dy = y - drag.y0;
-  const [W, H] = outSize();
-  const snap = 16 * uiScale();
-  s.fitMode = null;
-  if (!drag.handle) {
-    t.x = b.x + dx; t.y = b.y + dy;
-    // kenarlara yapışma
-    if (Math.abs(t.x) < snap) t.x = 0;
-    if (Math.abs(t.y) < snap) t.y = 0;
-    if (Math.abs(t.x + t.w - W) < snap) t.x = W - t.w;
-    if (Math.abs(t.y + t.h - H) < snap) t.y = H - t.h;
-    return;
-  }
-  const hd = drag.handle, min = 20;
-  let { x: nx, y: ny, w: nw, h: nh } = b;
-  if (hd.includes('e')) nw = Math.max(min, b.w + dx);
-  if (hd.includes('w')) { nw = Math.max(min, b.w - dx); nx = b.x + b.w - nw; }
-  if (hd.includes('s')) nh = Math.max(min, b.h + dy);
-  if (hd.includes('n')) { nh = Math.max(min, b.h - dy); ny = b.y + b.h - nh; }
-  if (e.shiftKey && hd.length === 2) { // köşeden oran koruyarak
-    const ratio = b.w / b.h;
-    if (nw / nh > ratio) nh = nw / ratio; else nw = nh * ratio;
-    if (hd.includes('w')) nx = b.x + b.w - nw;
-    if (hd.includes('n')) ny = b.y + b.h - nh;
-  }
-  Object.assign(t, { x: nx, y: ny, w: nw, h: nh });
-});
-overlay.addEventListener('pointerup', () => { drag = null; });
-
-/* ---------- Sağ tık menüsü ---------- */
-function hideMenu() { $('ctxMenu').classList.add('hidden'); }
-overlay.addEventListener('contextmenu', (e) => {
-  e.preventDefault();
-  const [x, y] = toCanvas(e);
-  const hit = hitSource(x, y);
-  if (hit) selectSource(hit);
-  if (!sources[state.selected].stream) return;
-  const m = $('ctxMenu');
-  $('ctxTitle').textContent = state.selected === 'cam' ? 'Web kamerası' : 'Ekran / Oyun';
-  m.classList.remove('hidden');
-  const mw = m.offsetWidth, mh = m.offsetHeight;
-  m.style.left = Math.min(e.clientX, innerWidth - mw - 8) + 'px';
-  m.style.top = Math.min(e.clientY, innerHeight - mh - 8) + 'px';
-});
-$('ctxMenu').addEventListener('click', (e) => {
-  const b = e.target.closest('button[data-act]');
-  if (b) { doAction(b.dataset.act); hideMenu(); }
-});
-document.addEventListener('pointerdown', (e) => { if (!e.target.closest('#ctxMenu') && e.target !== overlay) hideMenu(); });
+}
 
 /* ---------- Kayıt ---------- */
-function makeVideoTrack() {
-  state.genWriter = null; state.capTrack = null; state.genPending = 0;
-  if ('MediaStreamTrackGenerator' in window && 'VideoFrame' in window) {
-    // Her tik tam olarak bir kare: gerçek sabit 60 FPS
-    state.gen = new MediaStreamTrackGenerator({ kind: 'video' });
-    state.genWriter = state.gen.writable.getWriter();
-    return state.gen;
-  }
-  const cs = canvas.captureStream(0);
-  state.capTrack = cs.getVideoTracks()[0];
-  return state.capTrack;
+let out = null; // { writable, fileHandle, parts, chain, name }
+function onRecData(buf, position) {
+  if (!out) return;
+  state.bytes += position === 0 ? 0 : buf.length;
+  $('sizeInfo').textContent = fmtSize(state.bytes);
+  if (out.writable) {
+    const w = out.writable;
+    out.chain = out.chain.then(() => (position === 0 ? w.write({ type: 'write', position: 0, data: buf }) : w.write(buf)))
+      .catch((e) => { if (!out.failed) { out.failed = true; toast('Diske yazılamadı: ' + e.message, 8000); } });
+  } else if (position === 0) out.parts[0] = buf;
+  else out.parts.push(buf);
 }
 async function startRecording() {
+  if (state.busy || state.recorder) return;
   if (!sources.screen.stream) return toast('Önce bir ekran/oyun seçin.');
-  const fmt = FORMATS[+$('format').value];
-  if (!fmt) return toast('Desteklenen format yok.');
-  await ensureAudio();
-  if (state.audioCtx.state === 'suspended') await state.audioCtx.resume();
-  applyOutSize();
+  state.busy = true;
+  try {
+    await ensureAudio();
+    if (state.audioCtx.state === 'suspended') await state.audioCtx.resume();
+    applyOutSize();
+    if (!state.desktop.source && $('gameAudio').value !== 'none') toast('Uyarı: oyun sesi alınmıyor, kayıtta oyun sesi olmayacak.', 6000);
 
-  const tracks = [makeVideoTrack()];
-  if (state.desktop.source || state.mic.source) tracks.push(...state.dest.stream.getAudioTracks());
-  if (!state.desktop.source && $('gameAudio').value !== 'none') toast('Uyarı: oyun sesi alınmıyor, kayıtta oyun sesi olmayacak.', 6000);
-  const stream = new MediaStream(tracks);
+    const name = `Kayit_${stamp()}.mp4`;
+    state.bytes = 0;
+    out = { writable: null, fileHandle: null, parts: [], chain: Promise.resolve(), name, failed: false };
+    if (state.dirHandle && (await verifyPermission(state.dirHandle))) {
+      try {
+        out.fileHandle = await state.dirHandle.getFileHandle(name, { create: true });
+        out.writable = await out.fileHandle.createWritable();
+      } catch { toast('Klasöre yazılamadı, kayıt bellekte tutulacak.'); }
+    }
+    if (!out.writable) toast('Uyarı: kayıt klasörü seçilmedi. Uzun kayıtlar bellekte tutulur. “Kayıt klasörü seç” önerilir.', 7000);
 
-  const name = `Kayit_${stamp()}.${fmt.ext}`;
-  state.bytes = 0;
-  let writable = null, fileHandle = null;
-  if (state.dirHandle && (await verifyPermission(state.dirHandle))) {
-    try {
-      fileHandle = await state.dirHandle.getFileHandle(name, { create: true });
-      writable = await fileHandle.createWritable();
-    } catch { toast('Klasöre yazılamadı, kayıt bellekte tutulacak.'); }
+    // Mikserin çıkışı (oyun sesi + mikrofon) çizim iş parçacığına aktarılır
+    const audioCodec = $('format').value;
+    let audioReadable = null;
+    if (audioCodec !== 'none') {
+      state.recAudioTrack = state.dest.stream.getAudioTracks()[0].clone();
+      audioReadable = new MediaStreamTrackProcessor({ track: state.recAudioTrack }).readable;
+    }
+    const started = Promise.race([waitWorker('recStarted'), waitWorker('recError')]);
+    worker.postMessage({
+      type: 'startRec', audioCodec, audioReadable,
+      bitrate: Math.max(MIN_BITRATE, +$('bitrate').value), bitrateMode: $('brMode').value,
+    }, audioReadable ? [audioReadable] : []);
+    const res = await started;
+    if (res.type === 'recError') {
+      toast('Kayıt başlatılamadı: ' + res.msg, 9000);
+      await cleanupOut(true);
+      return;
+    }
+    state.recInfo = res;
+    state.recorder = { state: 'recording' };
+    state.recStart = performance.now(); state.pausedTotal = 0; state.pauseStart = 0;
+    state.timerId = setInterval(() => ($('timer').textContent = fmtTime(elapsed())), 250);
+    setRecordingUI(true);
+    toast(`Kayıt başladı ⏺ (${res.hw === 'prefer-hardware' ? 'donanım kodlayıcı' : 'kodlayıcı'}, ${res.mode === 'constant' ? 'sabit bitrate' : 'değişken bitrate'})`);
+  } finally {
+    state.busy = false;
   }
-  if (!writable) toast('Uyarı: kayıt klasörü seçilmedi. Uzun kayıtlar bellekte tutulur. “Kayıt klasörü seç” önerilir.', 7000);
-
-  const opts = {
-    mimeType: fmt.mime,
-    videoBitsPerSecond: Math.max(MIN_BITRATE, +$('bitrate').value),
-    audioBitsPerSecond: 192000,
-    videoBitrateMode: $('brMode').value,
-    videoKeyFrameIntervalDuration: 2000,
-  };
-  let rec;
-  try { rec = new MediaRecorder(stream, opts); }
-  catch {
-    try { delete opts.videoBitrateMode; delete opts.videoKeyFrameIntervalDuration; rec = new MediaRecorder(stream, opts); }
-    catch (e) { return toast('Kayıt başlatılamadı: ' + e.message, 5000); }
+}
+async function cleanupOut(discard) {
+  if (state.recAudioTrack) { state.recAudioTrack.stop(); state.recAudioTrack = null; }
+  if (!out) return null;
+  const o = out; out = null;
+  await o.chain;
+  if (o.writable) {
+    if (discard) { try { await o.writable.abort(); } catch { /* yoksay */ } return null; }
+    await o.writable.close();
+    return { file: await o.fileHandle.getFile(), name: o.name, saved: true };
   }
-
-  const chunks = [], writeQueue = [];
-  const gen = state.gen;
-  rec.ondataavailable = (e) => {
-    if (!e.data || !e.data.size) return;
-    state.bytes += e.data.size;
-    $('sizeInfo').textContent = fmtSize(state.bytes);
-    if (writable) writeQueue.push(writable.write(e.data));
-    else chunks.push(e.data);
-  };
-  rec.onstop = async () => {
-    await Promise.allSettled(writeQueue);
-    let file;
-    if (writable) { await writable.close(); file = await fileHandle.getFile(); }
-    else file = new Blob(chunks, { type: fmt.mime.split(';')[0] });
-    addRecording({ name, url: URL.createObjectURL(file), size: file.size, duration: rec._duration, type: 'video', saved: !!writable });
-    try { gen?.stop(); } catch { /* yoksay */ }
-  };
-  rec.onerror = (e) => {
-    toast('Kayıt hatası: ' + (e.error?.message || 'kodlayıcı bu ayarı desteklemiyor') + '. Daha düşük çözünürlük deneyin.', 8000);
-    stopRecording();
-  };
-  rec.start(1000);
-  state.recorder = rec;
-  state.recStart = performance.now(); state.pausedTotal = 0; state.pauseStart = 0;
-  state.timerId = setInterval(() => ($('timer').textContent = fmtTime(elapsed())), 250);
-  setRecordingUI(true);
-  toast('Kayıt başladı ⏺');
+  if (discard) return null;
+  return { file: new Blob(o.parts, { type: 'video/mp4' }), name: o.name, saved: false };
+}
+async function abortRecording() {
+  state.recorder = null;
+  clearInterval(state.timerId);
+  setRecordingUI(false);
+  worker.postMessage({ type: 'stopRec' });
+  await waitWorker('recDone');
+  const r = await cleanupOut(false);
+  if (r && r.file.size) addRecording({ name: r.name, url: URL.createObjectURL(r.file), size: r.file.size, type: 'video', saved: r.saved });
 }
 function elapsed() {
   if (!state.recStart) return 0;
   return (state.pauseStart || performance.now()) - state.recStart - state.pausedTotal;
 }
 async function stopRecording() {
-  const rec = state.recorder;
-  if (!rec) return;
-  state.recorder = null;
-  rec._duration = elapsed();
-  clearInterval(state.timerId);
-  if (rec.state !== 'inactive') rec.stop();
-  state.genWriter = null; state.capTrack = null;
-  setRecordingUI(false);
-  toast('Kayıt kaydedildi ✔');
+  if (!state.recorder || state.busy) return;
+  state.busy = true;
+  try {
+    const duration = elapsed();
+    state.recorder = null;
+    clearInterval(state.timerId);
+    setRecordingUI(false);
+    $('sizeInfo').textContent = 'Kaydediliyor…';
+    const done = waitWorker('recDone');
+    worker.postMessage({ type: 'stopRec' });
+    const info = await done;
+    const r = await cleanupOut(false);
+    if (r) addRecording({ name: r.name, url: URL.createObjectURL(r.file), size: r.file.size, duration: info.ms || duration, type: 'video', saved: r.saved });
+    $('sizeInfo').textContent = r ? fmtSize(r.file.size) : '0 MB';
+    toast(info.dropped ? `Kayıt kaydedildi ✔ (kodlayıcı ${info.dropped} kez yetişemedi — daha düşük çözünürlük/bitrate deneyin)` : 'Kayıt kaydedildi ✔', 6000);
+  } finally {
+    state.busy = false;
+  }
 }
 function togglePause() {
   const rec = state.recorder;
   if (!rec) return;
   const ind = $('recIndicator');
   if (rec.state === 'recording') {
-    rec.pause(); state.pauseStart = performance.now();
+    rec.state = 'paused';
+    worker.postMessage({ type: 'pause', paused: true });
+    state.pauseStart = performance.now();
     $('btnPause').textContent = '▶ Devam Et';
     ind.className = 'rec-ind paused'; ind.textContent = '❚❚ DURAKLATILDI';
-  } else if (rec.state === 'paused') {
-    rec.resume(); state.pausedTotal += performance.now() - state.pauseStart; state.pauseStart = 0;
+  } else {
+    rec.state = 'recording';
+    worker.postMessage({ type: 'pause', paused: false });
+    state.pausedTotal += performance.now() - state.pauseStart; state.pauseStart = 0;
     $('btnPause').textContent = '⏸ Duraklat';
     ind.className = 'rec-ind on'; ind.textContent = '● KAYIT';
   }
@@ -710,14 +816,27 @@ function setRecordingUI(on) {
   $('recIndicator').textContent = '● KAYIT';
   for (const id of ['format', 'resolution', 'bitrate', 'brMode']) $(id).disabled = on;
   if (!on) { $('timer').textContent = '00:00:00'; state.recStart = 0; }
-  document.title = on ? '⏺ Kayıt — OyunKayıt Studio' : 'OyunKayıt Studio';
+  document.title = on ? '⏺ Kayıt — Nika Kayıt' : 'Nika Kayıt';
 }
+
+/* Kısayol komutları (klavye veya eklenti). Bipler kayda girmesin diye sıralı çalınır. */
+async function cmdRecord() {
+  if (state.recorder) { await stopRecording(); beep(520, 120, 2); }
+  else if (!$('btnRecord').disabled) { beep(880, 120); await sleep(250); await startRecording(); }
+}
+async function cmdPause() {
+  const rec = state.recorder;
+  if (!rec) return;
+  if (rec.state === 'recording') { togglePause(); beep(660, 90, 1); }
+  else { beep(660, 90, 1); await sleep(250); togglePause(); }
+}
+async function cmdShot() { await screenshot(); }
 
 /* ---------- Boyut tahmini ---------- */
 function updateEstimate() {
   const res = +$('resolution').value, br = Math.max(MIN_BITRATE, +$('bitrate').value);
   const gb = ((br + 192000) * 1800) / 8 / 1e9;
-  let txt = `Tahmini boyut: 30 dk ≈ ${gb.toFixed(1)} GB, 1 saat ≈ ${(gb * 2).toFixed(1)} GB.`;
+  let txt = `Tahmini boyut (en fazla): 30 dk ≈ ${gb.toFixed(1)} GB, 1 saat ≈ ${(gb * 2).toFixed(1)} GB.`;
   const src = sources.screen.natH;
   if (src && src < res) txt += ` Ekranınız ${src}p; görüntü ${res}p'ye büyütülecek (netlik artmaz).`;
   if (res >= 4320) txt += ' 8K60 çoğu ekran kartında tarayıcıdan kaydedilemez; kayıt başlamazsa 4K seçin.';
@@ -734,8 +853,9 @@ function onResolutionChange() {
 /* ---------- Ekran görüntüsü ---------- */
 async function screenshot() {
   if (!sources.screen.stream) return;
-  render();
-  const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+  const wait = waitWorker('shot');
+  worker.postMessage({ type: 'shot' });
+  const { blob } = await wait;
   const name = `Goruntu_${stamp()}.png`;
   let saved = false;
   if (state.dirHandle && (await verifyPermission(state.dirHandle))) {
@@ -746,6 +866,7 @@ async function screenshot() {
     } catch { /* yoksay */ }
   }
   addRecording({ name, url: URL.createObjectURL(blob), size: blob.size, type: 'image', saved });
+  beep(1200, 60);
   toast('Ekran görüntüsü alındı 📸');
 }
 
@@ -771,7 +892,7 @@ function addRecording(r) {
 }
 
 /* ---------- Kayıt klasörü ---------- */
-const DB = 'oyunkayit', STORE = 'kv';
+const DB = 'oyunkayit', STORE = 'kv'; // eski sürümden seçilen klasör korunsun diye ad değişmedi
 function idb(mode, fn) {
   return new Promise((res, rej) => {
     const o = indexedDB.open(DB, 1);
@@ -793,7 +914,7 @@ async function verifyPermission(h) {
 async function pickFolder() {
   if (!window.showDirectoryPicker) return toast('Bu tarayıcı klasör seçmeyi desteklemiyor (Chrome/Edge gerekli).', 5000);
   try {
-    const h = await window.showDirectoryPicker({ id: 'oyunkayit', mode: 'readwrite', startIn: 'videos' });
+    const h = await window.showDirectoryPicker({ id: 'nikakayit', mode: 'readwrite', startIn: 'videos' });
     state.dirHandle = h;
     await idb('readwrite', (s) => s.put(h, 'dir'));
     $('folderInfo').textContent = `Kayıt klasörü: ${h.name}`;
@@ -806,6 +927,29 @@ async function loadFolder() {
     if (h) { state.dirHandle = h; $('folderInfo').textContent = `Kayıt klasörü: ${h.name}`; }
   } catch { /* yoksay */ }
 }
+
+/* ---------- Sağ panel aç/kapa ---------- */
+function setPanel(hidden) {
+  document.body.classList.toggle('panel-hidden', hidden);
+  $('btnPanel').textContent = hidden ? '◧ Paneli göster' : '◨ Paneli gizle';
+  lsSet('nika.panelHidden', hidden ? '1' : '0');
+}
+
+/* ---------- Global kısayol eklentisi köprüsü ---------- */
+window.addEventListener('message', (e) => {
+  if (e.source !== window || !e.data) return;
+  if (e.data.nikaExt) {
+    state.extConnected = true;
+    const el = $('extStatus');
+    el.className = 'small ok';
+    el.innerHTML = '✔ Nika Kısayol eklentisi bağlı — oyun içindeyken: <kbd>Ctrl+Shift+9</kbd> kayıt, <kbd>Ctrl+Shift+8</kbd> duraklat, <kbd>Ctrl+Shift+7</kbd> ekran görüntüsü';
+  }
+  const cmd = e.data.nikaCommand;
+  if (cmd === 'toggle-record') cmdRecord();
+  else if (cmd === 'toggle-pause') cmdPause();
+  else if (cmd === 'screenshot') cmdShot();
+});
+window.postMessage({ nikaPing: true }, location.origin);
 
 /* ---------- PWA kurulum ---------- */
 let installEvt = null;
@@ -826,6 +970,8 @@ $('btnRecord').onclick = () => (state.recorder ? stopRecording() : startRecordin
 $('btnPause').onclick = togglePause;
 $('btnShot').onclick = screenshot;
 $('btnFolder').onclick = pickFolder;
+$('btnPanel').onclick = () => setPanel(!document.body.classList.contains('panel-hidden'));
+$('btnCropMode').onclick = () => setCropMode(!state.cropMode);
 $('chkMic').onchange = toggleMic;
 $('chkCam').onchange = toggleCam;
 $('micSelect').onchange = () => $('chkMic').checked && toggleMic();
@@ -850,26 +996,33 @@ document.querySelectorAll('.mute').forEach((b) => {
   };
 });
 document.addEventListener('keydown', (e) => {
-  if (e.target.matches('input, select, textarea')) return;
-  if (e.key === 'F9') { e.preventDefault(); if (!$('btnRecord').disabled) $('btnRecord').click(); }
-  else if (e.key === 'F10') { e.preventDefault(); togglePause(); }
-  else if (e.key === 'F11') { e.preventDefault(); screenshot(); }
+  if (e.target.matches('input[type=number], input[type=text], select, textarea')) return;
+  if (e.key === 'F9') { e.preventDefault(); cmdRecord(); }
+  else if (e.key === 'F10') { e.preventDefault(); cmdPause(); }
+  else if (e.key === 'F11') { e.preventDefault(); cmdShot(); }
   else if (e.ctrlKey && !e.shiftKey && !e.altKey) {
-    const map = { f: 'fit', s: 'cover', d: 'center', r: 'reset' };
-    const act = map[e.key.toLowerCase()];
+    const k = e.key.toLowerCase();
+    if (k === 'b') { e.preventDefault(); setPanel(!document.body.classList.contains('panel-hidden')); return; }
+    const act = { f: 'fit', s: 'cover', d: 'center', r: 'reset' }[k];
     if (act && sources[state.selected].stream) { e.preventDefault(); doAction(act); }
-  } else if (e.key === 'Escape') hideMenu();
+  } else if (e.key === 'Escape') { hideMenu(); if (state.cropMode) setCropMode(false); }
 });
 window.addEventListener('beforeunload', (e) => { if (state.recorder) { e.preventDefault(); e.returnValue = ''; } });
 navigator.mediaDevices?.addEventListener?.('devicechange', listDevices);
 
 /* ---------- Başlangıç ---------- */
-if (!navigator.mediaDevices?.getDisplayMedia) {
-  toast('Bu tarayıcı ekran yakalamayı desteklemiyor. Bilgisayarda Chrome veya Edge kullanın.', 10000);
+function unsupported() {
+  toast('Bu tarayıcı Nika Kayıt\'ı desteklemiyor. Bilgisayarda güncel Chrome veya Edge kullanın.', 15000);
   $('btnScreen').disabled = true;
 }
-fillFormats();
-applyOutSize();
+if (!SUPPORTED || !navigator.mediaDevices?.getDisplayMedia) unsupported();
+else {
+  initWorker();
+  detectFormats().then((ok) => { if (!ok) unsupported(); });
+}
+setPanel(lsGet('nika.panelHidden') === '1');
 updateEstimate();
+showCropInputs();
 listDevices();
 loadFolder();
+requestAnimationFrame(renderOverlay);

@@ -3,7 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>OyunKayıt Studio</title>
+  <title>Nika Kayıt</title>
+  <meta name="application-name" content="Nika Kayıt">
+  <meta name="nika-kayit" content="1">
   <meta name="theme-color" content="#14161c">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon-192.png">
@@ -11,7 +13,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="dot"></span> OyunKayıt Studio</div>
+    <div class="brand"><span class="dot"></span> Nika Kayıt</div>
     <div class="status">
       <span id="recIndicator" class="rec-ind">● KAYIT</span>
       <span id="timer" class="timer">00:00:00</span>
@@ -19,6 +21,7 @@
       <span id="sizeInfo" class="muted">0 MB</span>
     </div>
     <button id="installBtn" class="btn ghost hidden">⬇ Uygulama olarak kur</button>
+    <button id="btnPanel" class="btn ghost" title="Sağ paneli gizle / göster (Ctrl+B)">◨ Paneli gizle</button>
   </header>
 
   <main class="layout">
@@ -51,7 +54,17 @@
         <span class="sep"></span>
         <button data-act="reset" title="Dönüştürmeyi sıfırla (Ctrl+R)">↺ Sıfırla</button>
       </div>
-      <p class="hint">Önizlemede kaynağa tıklayıp <b>sürükleyerek taşıyın</b>, kenar ve köşelerdeki tutamaçlarla <b>serbestçe boyutlandırın</b> (Shift = oranı koru). Sağ tık = dönüştürme menüsü.</p>
+      <div class="toolbar crop-bar">
+        <button id="btnCropMode" title="Açıkken tutamaçlar boyutlandırmak yerine kırpar (veya Alt'a basılı tutup sürükleyin)">✂ Kırpma modu</button>
+        <span class="sep"></span>
+        <label>Sol <input type="number" min="0" step="1" data-crop="w" class="crop-in"></label>
+        <label>Sağ <input type="number" min="0" step="1" data-crop="e" class="crop-in"></label>
+        <label>Üst <input type="number" min="0" step="1" data-crop="n" class="crop-in"></label>
+        <label>Alt <input type="number" min="0" step="1" data-crop="s" class="crop-in"></label>
+        <span class="muted small">px</span>
+        <button data-act="cropReset" title="Kırpmayı sıfırla">Kırpmayı sıfırla</button>
+      </div>
+      <p class="hint">Önizlemede kaynağa tıklayıp <b>sürükleyerek taşıyın</b>, kenar ve köşelerdeki tutamaçlarla <b>serbestçe boyutlandırın</b> (Shift = oranı koru). <b>Kırpmak</b> için Alt'a basılı tutup kenarı sürükleyin ya da “Kırpma modu”nu açın. Sağ tık = dönüştürme menüsü.</p>
     </section>
 
     <!-- Sağ panel -->
@@ -148,7 +161,9 @@
         <button id="btnRecord" class="btn rec" disabled>⏺ Kaydı Başlat</button>
         <button id="btnPause" class="btn" disabled>⏸ Duraklat</button>
         <button id="btnShot" class="btn" disabled>📸 Ekran Görüntüsü</button>
-        <p class="muted small">Kısayollar (uygulama penceresi aktifken): <kbd>F9</kbd> kayıt, <kbd>F10</kbd> duraklat, <kbd>F11</kbd> ekran görüntüsü</p>
+        <p class="muted small">Uygulama penceresi aktifken: <kbd>F9</kbd> kayıt, <kbd>F10</kbd> duraklat, <kbd>F11</kbd> ekran görüntüsü</p>
+        <p id="extStatus" class="small warn">Oyun içindeyken çalışan kısayollar için “Nika Kısayol” eklentisini kurun.</p>
+        <label class="chk"><input type="checkbox" id="chkBeep" checked> Kısayolda sesli uyarı (bip)</label>
       </div>
     </aside>
   </main>
@@ -176,6 +191,9 @@
     <button data-act="center">Ekrana ortala <kbd>Ctrl+D</kbd></button>
     <button data-act="centerV">Dikeye hizala</button>
     <button data-act="centerH">Yataya hizala</button>
+    <hr>
+    <button data-act="cropMode">Kırpma modunu aç / kapat</button>
+    <button data-act="cropReset">Kırpmayı sıfırla</button>
   </div>
 
   <div id="toast" class="toast"></div>
