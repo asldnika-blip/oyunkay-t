@@ -16,7 +16,9 @@ Kayıtlar yalnızca sizin bilgisayarınıza kaydedilir; buluta veya GitHub'a gö
 
 ## Kısayollar
 - Uygulama penceresi aktifken: F9 kayıt, F10 duraklat, F11 ekran görüntüsü
-- Oyun içindeyken (Nika Kısayol eklentisi ile): Ctrl+Shift+9 kayıt, Ctrl+Shift+8 duraklat, Ctrl+Shift+7 ekran görüntüsü
+- Oyun içindeyken, program başka ekrandayken bile (kurulum gerekmez): klavyedeki medya tuşları
+  ⏯ Oynat/Duraklat = kayıt başlat/durdur, ⏮ Önceki = duraklat/devam, ⏭ Sonraki = ekran görüntüsü
+  (dizüstünde genelde Fn + ilgili tuş). Aynı anda Spotify/YouTube çalıyorsa tuşlar en son çalan uygulamaya gidebilir.
 
 ## Yayınlama
 Bu klasördeki dosyaları GitHub deposuna yükleyip Settings → Pages'ten yayınlayın.

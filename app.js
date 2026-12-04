@@ -570,6 +570,7 @@ function updateDesktopStatus() {
 
 /* ---------- Ekran yakalama ---------- */
 async function pickScreen() {
+  startMediaKeys(); // kullanıcı tıklaması geçerliyken başlat
   try {
     const p = navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: FPS, max: FPS }, width: { max: 7680 }, height: { max: 4320 }, cursor: 'always' },
@@ -805,6 +806,7 @@ function togglePause() {
     $('btnPause').textContent = '⏸ Duraklat';
     ind.className = 'rec-ind on'; ind.textContent = '● KAYIT';
   }
+  updateMediaSession();
 }
 function setRecordingUI(on) {
   const b = $('btnRecord');
@@ -817,6 +819,7 @@ function setRecordingUI(on) {
   for (const id of ['format', 'resolution', 'bitrate', 'brMode']) $(id).disabled = on;
   if (!on) { $('timer').textContent = '00:00:00'; state.recStart = 0; }
   document.title = on ? '⏺ Kayıt — Nika Kayıt' : 'Nika Kayıt';
+  updateMediaSession();
 }
 
 /* Kısayol komutları (klavye veya eklenti). Bipler kayda girmesin diye sıralı çalınır. */
@@ -935,7 +938,73 @@ function setPanel(hidden) {
   lsSet('nika.panelHidden', hidden ? '1' : '0');
 }
 
-/* ---------- Global kısayol eklentisi köprüsü ---------- */
+/* ---------- Medya tuşları (kurulum gerektirmeyen global kısayollar) ----------
+ * Windows, klavyedeki medya tuşlarını (⏯ ⏭ ⏮) hangi pencere odakta olursa olsun
+ * ses çalan tarayıcı sekmesine iletir. Bunun için sayfa duyulmayacak kadar sessiz
+ * bir ses döngüsü çalar ve Media Session işleyicilerini kaydeder.
+ */
+const media = { el: null, active: false };
+function silentWav(sec = 12, sr = 8000) {
+  const n = sec * sr, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const s = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  s(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); s(8, 'WAVE'); s(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  s(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(Math.random() * 2 - 1), true); // ~-90 dB, duyulmaz
+  return new Blob([buf], { type: 'audio/wav' });
+}
+async function startMediaKeys() {
+  if (!('mediaSession' in navigator) || !$('chkMediaKeys').checked) return;
+  if (!media.el) {
+    media.el = new Audio(URL.createObjectURL(silentWav()));
+    media.el.loop = true;
+    const ms = navigator.mediaSession;
+    const on = (action, fn) => { try { ms.setActionHandler(action, fn); } catch { /* desteklenmiyor */ } };
+    on('play', () => cmdRecord());
+    on('pause', () => cmdRecord());
+    on('stop', () => { if (state.recorder) cmdRecord(); });
+    on('nexttrack', () => cmdShot());
+    on('previoustrack', () => cmdPause());
+  }
+  try {
+    await media.el.play();
+    media.active = true;
+    updateMediaSession();
+  } catch { media.active = false; }
+  showMediaKeyStatus();
+}
+function stopMediaKeys() {
+  if (media.el) media.el.pause();
+  media.active = false;
+  try { navigator.mediaSession.metadata = null; } catch { /* yoksay */ }
+  showMediaKeyStatus();
+}
+function updateMediaSession() {
+  if (!media.active || !('MediaMetadata' in window)) return;
+  const rec = state.recorder;
+  const status = !rec ? 'Hazır — ⏯ ile kayda başla' : rec.state === 'paused' ? '❚❚ Duraklatıldı — ⏮ ile devam' : '● Kayıt sürüyor — ⏯ ile durdur';
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: 'Nika Kayıt', artist: status, album: '⏯ kayıt · ⏮ duraklat · ⏭ ekran görüntüsü',
+    artwork: [{ src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }],
+  });
+  navigator.mediaSession.playbackState = 'playing'; // tuşlar her zaman bize gelsin
+}
+function showMediaKeyStatus() {
+  if (state.extConnected) return;
+  const el = $('extStatus');
+  if (media.active) {
+    el.className = 'small ok';
+    el.innerHTML = '✔ Medya tuşları aktif — oyun içindeyken: <kbd>⏯</kbd> kayıt başlat/durdur, <kbd>⏮</kbd> duraklat/devam, <kbd>⏭</kbd> ekran görüntüsü (dizüstünde <kbd>Fn</kbd> + tuş).';
+  } else if ($('chkMediaKeys').checked) {
+    el.className = 'small muted';
+    el.innerHTML = 'Medya tuşları ekran seçildikten sonra aktif olur: <kbd>⏯</kbd> kayıt, <kbd>⏮</kbd> duraklat, <kbd>⏭</kbd> ekran görüntüsü.';
+  } else {
+    el.className = 'small muted'; el.textContent = 'Medya tuşlarıyla kontrol kapalı.';
+  }
+}
+
+/* ---------- Global kısayol eklentisi köprüsü (isteğe bağlı) ---------- */
 window.addEventListener('message', (e) => {
   if (e.source !== window || !e.data) return;
   if (e.data.nikaExt) {
@@ -973,6 +1042,7 @@ $('btnFolder').onclick = pickFolder;
 $('btnPanel').onclick = () => setPanel(!document.body.classList.contains('panel-hidden'));
 $('btnCropMode').onclick = () => setCropMode(!state.cropMode);
 $('chkMic').onchange = toggleMic;
+$('chkMediaKeys').onchange = () => ($('chkMediaKeys').checked ? startMediaKeys() : stopMediaKeys());
 $('chkCam').onchange = toggleCam;
 $('micSelect').onchange = () => $('chkMic').checked && toggleMic();
 $('camSelect').onchange = () => $('chkCam').checked && toggleCam();
